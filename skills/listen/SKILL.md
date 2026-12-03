@@ -24,7 +24,7 @@ You listen by **reading physical `Synth` Python code** (the exact symmetric inve
      - **Music (`add_notes`)**: convert `f0_hz` → note names (`round(69 + 12*log2(f/440))`), compute inter-onset intervals / BPM, pitch-class counts, and contour.
      - **Speech (`add_formant_voice` + `add_filtered_noise` + `add_transients`)**: segment syllables by `amp` peaks/valleys, print each syllable's `(t_start..t_end, f0, F1/F2/F3 trajectory, nasal, neighboring noise/burst bands)`.
      - **Ambient SFX (`add_filtered_noise` + `add_transients`)**: compute mean event rate, chirp/frequency distribution, and 5-band envelope trend.
-4. Infer what was said, played, or heard **from the physical code alone** (never call an ASR or music-ID service).
+4. Infer what was said, played, or heard **from the physical code alone** (never call an ASR or music-ID service). Consider both English and other languages — do not assume one language from conversation context alone.
 5. **Minimal output.** Reply with **only** two lines — nothing else (no analysis, no acoustic breakdown, no caveats, no follow-up questions):
    - The audio file path (`Audio: ...` printed by `listen.py`)
-   - The recognition result — or plainly state it cannot be recognized (e.g. `识别不了`) if uncertain.
+   - The recognition result — or plainly state it cannot be recognized if uncertain.
