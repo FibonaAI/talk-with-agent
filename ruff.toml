@@ -1,0 +1,6 @@
+line-length = 120
+# names sound.py injects into the scripts it runs (skills/sound/examples)
+builtins = ["SR", "Synth", "np", "pchip", "play", "polish_bigvgan"]
+
+[lint]
+extend-select = ["I"]

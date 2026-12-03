@@ -1,0 +1,15 @@
+{
+  "name": "talk-with-agent",
+  "description": "Pure-physics audio skills for coding agents",
+  "owner": {
+    "name": "TalkWIthKeyboard"
+  },
+  "plugins": [
+    {
+      "name": "talk-with-agent",
+      "description": "Speak and listen with pure physics: /sound synthesizes any sound from a 5-primitive Synth script, /listen decompiles audio back into the same code",
+      "version": "0.1.0",
+      "source": "./"
+    }
+  ]
+}

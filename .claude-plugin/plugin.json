@@ -1,0 +1,12 @@
+{
+  "name": "talk-with-agent",
+  "description": "Speak and listen with pure physics: /sound synthesizes any sound from a 5-primitive Synth script, /listen decompiles audio back into the same code",
+  "version": "0.1.0",
+  "author": {
+    "name": "TalkWIthKeyboard"
+  },
+  "homepage": "https://github.com/FibonaAI/talk-with-agent",
+  "repository": "https://github.com/FibonaAI/talk-with-agent",
+  "license": "MIT",
+  "keywords": ["skills", "audio", "speech", "synthesis", "dsp"]
+}
