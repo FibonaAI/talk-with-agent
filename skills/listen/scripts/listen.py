@@ -25,9 +25,10 @@ import numpy as np
 import parselmouth
 import sounddevice as sd
 import soundfile as sf
+from scipy.ndimage import median_filter
 from scipy.signal import butter, find_peaks, sosfilt
 
-SR_REC = 16000
+SR_REC = 24000
 SR_WORK = 24000
 BLOCK = SR_REC // 10  # 100 ms
 WAIT, PAUSE, MAX_SPEECH = 6.0, 0.8, 5.0
@@ -103,10 +104,15 @@ def record(max_sec: float = MAX_SPEECH) -> np.ndarray:
     return y * (0.9 / (float(np.abs(y).max()) + 1e-9))  # loud enough to replay the saved WAV
 
 
-def _band_energies(stft_mag: np.ndarray, freqs: np.ndarray, pct: float) -> np.ndarray:
-    """Normalized 5-band RMS energy [5, T] from an already-computed STFT magnitude."""
+def _band_rms(stft_mag: np.ndarray, freqs: np.ndarray) -> np.ndarray:
+    """5-band RMS energy [5, T] from an already-computed STFT magnitude."""
     masks = [(freqs >= lo) & (freqs <= hi) for lo, hi in NOISE_BANDS]
-    band_e = np.stack([np.sqrt(np.mean(stft_mag[m] ** 2, axis=0)) for m in masks], axis=0)
+    return np.stack([np.sqrt(np.mean(stft_mag[m] ** 2, axis=0)) for m in masks], axis=0)
+
+
+def _band_energies(stft_mag: np.ndarray, freqs: np.ndarray, pct: float) -> np.ndarray:
+    """Normalized 5-band RMS energy [5, T]."""
+    band_e = _band_rms(stft_mag, freqs)
     return band_e / (float(np.percentile(band_e, pct)) + 1e-6)
 
 
@@ -191,61 +197,139 @@ def _extract_transients(y: np.ndarray, sr: int) -> list[list[float]]:
     return events
 
 
+def _clean_formant_track(raw: np.ndarray, voiced: np.ndarray, max_jump: float) -> np.ndarray:
+    """Reject 1-frame Praat LPC glitches and linearly interpolate across NaN gaps within each voiced span."""
+    out = raw.copy()
+    n = len(out)
+    # Mask isolated 1-frame spikes (e.g. Praat F1/F2 merge jumps) relative to valid neighbors
+    for i in range(1, n - 1):
+        if voiced[i] and np.isfinite(out[i]) and np.isfinite(out[i - 1]) and np.isfinite(out[i + 1]):
+            mid = 0.5 * (out[i - 1] + out[i + 1])
+            if abs(out[i] - mid) > max_jump and abs(out[i - 1] - out[i + 1]) < max_jump:
+                out[i] = np.nan
+    # Interpolate within contiguous voiced segments
+    i = 0
+    while i < n:
+        if not voiced[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and voiced[j]:
+            j += 1
+        seg = out[i:j]
+        valid = np.isfinite(seg)
+        if np.any(valid):
+            xs = np.arange(j - i, dtype=np.float64)
+            filled = np.interp(xs, xs[valid], seg[valid])
+            # Gentle 3-point median filter (endpoints kept) to suppress residual LPC jitter
+            out[i:j] = median_filter(filled, 3, mode="nearest")
+        i = j
+    return out
+
+
 def _extract_voice_and_noise(
     y: np.ndarray,
     sr: int,
     snd: parselmouth.Sound,
     pitch: parselmouth.Pitch,
     stft_mag: np.ndarray,
+    p_stft: np.ndarray,
     freqs: np.ndarray,
     stft_times: np.ndarray,
 ) -> tuple[list[list[float]], list[list[float]], list[list[float]]]:
-    """Extract formant keyframes, 5-band non-harmonic noise, and stop/click bursts reusing precomputed STFT & Praat."""
+    """Extract formant keyframes, physically calibrated 5-band noise, and stop bursts reusing STFT & Praat."""
     dur = len(y) / sr
-    times = np.arange(0.0, dur + 1e-6, 0.035)
-    formant = snd.to_formant_burg(time_step=0.01, max_number_of_formants=5, maximum_formant=5400.0)
+    times = np.arange(0.0, dur + 1e-6, 0.025)
+    f0_valid = pitch.selected_array["frequency"]
+    f0_valid = f0_valid[f0_valid > 0]
+    med_f0 = float(np.median(f0_valid)) if len(f0_valid) else 130.0
+    max_formant = 5000.0 if med_f0 < 165.0 else 5500.0
+    formant = snd.to_formant_burg(time_step=0.01, max_number_of_formants=5, maximum_formant=max_formant)
 
     flat_t = librosa.feature.spectral_flatness(S=stft_mag)[0]
+    flat_hi_t = librosa.feature.spectral_flatness(S=stft_mag[freqs >= 2200.0] + 1e-6)[0]
     rms_t = librosa.feature.rms(S=stft_mag, frame_length=1024)[0]
     rms_scale = float(np.percentile(rms_t, 98)) + 1e-6
-    band_norm = _band_energies(stft_mag, freqs, pct=99.0)
+    # HPSS aperiodic STFT isolates fricatives/bursts from harmonic vowel leakage. Gains are relative to
+    # Synth's white-noise STFT reference (std=0.10, Hann N=1024 -> bin RMS ~= 1.96), so high-frequency
+    # fricatives are never crushed by low-frequency vowel energy.
+    noise_aper = _band_rms(p_stft, freqs) / (0.10 * float(np.sqrt(np.sum(np.hanning(1024) ** 2))))
 
     nas_lo = (freqs >= 150.0) & (freqs <= 400.0)
     nas_hi = (freqs >= 600.0) & (freqs <= 3500.0)
-    bounds = [(200.0, 1050.0), (620.0, 2800.0), (1550.0, 3600.0), (2700.0, 4600.0)]
+    bounds = [(180.0, 1050.0), (580.0, 2900.0), (1450.0, 3700.0), (2600.0, 4700.0)]
+    max_jumps = [320.0, 650.0, 650.0, 700.0]
     defaults = [500.0, 1500.0, 2500.0, 3500.0]
 
-    voice_rows: list[list[float]] = []
-    noise_rows: list[list[float]] = []
-    for t in times:
-        ti = int(np.argmin(np.abs(stft_times - t)))
-        amp = float(np.clip(rms_t[ti] / rms_scale, 0.0, 1.2))
+    n_t = len(times)
+    tis = np.array([int(np.argmin(np.abs(stft_times - t))) for t in times], dtype=int)
+    amps = np.clip(rms_t[tis] / rms_scale, 0.0, 1.2)
+    f0s = np.zeros(n_t, dtype=np.float64)
+    raw_f = np.full((4, n_t), np.nan, dtype=np.float64)
+    f0_lo, f0_hi = max(60.0, 0.55 * med_f0), min(480.0, 1.85 * med_f0)
+    for idx_t, t in enumerate(times):
         pv = pitch.get_value_at_time(float(t))
-        f0 = float(pv) if (pv and np.isfinite(pv) and 65.0 <= pv <= 480.0) else 0.0
-
-        if f0 > 0 and amp >= 0.05:
-            fvals = []
+        if pv and np.isfinite(pv) and f0_lo <= pv <= f0_hi:
+            f0s[idx_t] = float(pv)
+        if f0s[idx_t] > 0 and amps[idx_t] >= 0.05:
             for j, (lo, hi) in enumerate(bounds):
                 fv = formant.get_value_at_time(j + 1, float(t))
-                fvals.append(round(float(fv)) if (fv and np.isfinite(fv) and lo <= fv <= hi) else round(defaults[j]))
+                if fv and np.isfinite(fv) and lo <= fv <= hi:
+                    raw_f[j, idx_t] = float(fv)
+
+    voiced = (f0s > 0) & (amps >= 0.05)
+    # Drop isolated 1-frame low-energy pitch blips (e.g. inside /h/ breath onsets)
+    for i in range(n_t):
+        if voiced[i] and amps[i] < 0.35:
+            prev_v = i > 0 and voiced[i - 1]
+            next_v = i + 1 < n_t and voiced[i + 1]
+            if not prev_v and not next_v:
+                voiced[i] = False
+                f0s[i] = 0.0
+    clean_f = np.stack([_clean_formant_track(raw_f[j], voiced, max_jumps[j]) for j in range(4)], axis=0)
+
+    # Calibrate nasal low/high energy ratio relative to this utterance's own vowel median (mic-EQ invariant)
+    nas_ratios = stft_mag[nas_lo][:, tis].mean(0) / (stft_mag[nas_hi][:, tis].mean(0) + 1e-6)
+    vowel_ref = voiced & (amps >= 0.35)
+    med_nas_ratio = float(np.median(nas_ratios[vowel_ref])) if np.any(vowel_ref) else 3.0
+
+    voice_rows: list[list[float]] = []
+    raw_noise: list[list[float]] = []
+    for idx_t, t in enumerate(times):
+        ti = tis[idx_t]
+        amp = float(amps[idx_t])
+        f0 = float(f0s[idx_t])
+
+        if voiced[idx_t]:
+            fvals = [
+                round(float(clean_f[j, idx_t])) if np.isfinite(clean_f[j, idx_t]) else round(defaults[j])
+                for j in range(4)
+            ]
             for j in range(1, 4):
                 if fvals[j] <= fvals[j - 1] + 120:
                     fvals[j] = fvals[j - 1] + 250
-            e_lo = float(np.mean(stft_mag[nas_lo, ti]))
-            e_hi = float(np.mean(stft_mag[nas_hi, ti])) + 1e-6
+            rel_nas = nas_ratios[idx_t] / max(med_nas_ratio, 1.0)
             nasal = (
-                round(float(np.clip((e_lo / e_hi - 5.5) / 6.0, 0.0, 0.95)), 2)
-                if (fvals[0] < 360 and amp < 0.58)
+                round(float(np.clip((rel_nas - 3.0) / 3.5, 0.0, 0.95)), 2)
+                if (fvals[0] < 330 and fvals[1] >= 850 and 0.12 <= amp <= 0.52)
                 else 0.0
             )
             voice_rows.append([round(float(t), 3), round(f0), round(amp, 2), *fvals, nasal])
         else:
             voice_rows.append([round(float(t), 3), 0, 0.0, 0, 0, 0, 0, 0.0])
 
-        is_noisy = (f0 == 0 and amp >= 0.03) or (float(flat_t[ti]) > 0.06)
-        b_vals = [round(float(band_norm[b, ti]), 2) if is_noisy else 0.0 for b in range(5)]
-        if any(v >= 0.05 for v in b_vals):
-            noise_rows.append([round(float(t), 3), *b_vals])
+        hi_unvoiced = float(noise_aper[2:, ti].max())
+        if f0 == 0 and (hi_unvoiced >= 0.04 or (amp >= 0.025 and float(flat_t[ti]) >= 0.015)):
+            # Suppress low-band vowel/glottal leakage when spectrum is steeply low-pass
+            b_vals = [round(float(np.clip(noise_aper[b, ti], 0.0, 1.5)), 2) for b in range(5)]
+            if b_vals[0] > 3.0 * (b_vals[2] + b_vals[3] + 0.1) and float(flat_t[ti]) < 0.02:
+                b_vals[0], b_vals[1] = 0.0, min(b_vals[1], 0.25)
+        elif f0 > 0 and float(flat_hi_t[ti]) > 0.10 and hi_unvoiced >= 0.05:
+            # Voiced fricative / breathy burst: keep high-band aperiodic energy without duplicating low vowel
+            b_vals = [0.0, 0.0] + [round(float(np.clip(noise_aper[b, ti], 0.0, 1.5)), 2) for b in range(2, 5)]
+        else:
+            b_vals = [0.0, 0.0, 0.0, 0.0, 0.0]
+        raw_noise.append([round(float(t), 3), *b_vals])
 
     compact_v: list[list[float]] = []
     for i, row in enumerate(voice_rows):
@@ -258,11 +342,20 @@ def _extract_voice_and_noise(
                 ref = voice_rows[i - 1] if prev_on else voice_rows[i + 1]
                 compact_v.append([row[0], ref[1], 0.0, ref[3], ref[4], ref[5], ref[6], 0.0])
 
+    # Compact noise rows with explicit zero boundaries so Synth doesn't interpolate across silent gaps
+    active_n = [any(v >= 0.04 for v in r[1:]) for r in raw_noise]
+    noise_rows: list[list[float]] = []
+    for i, row in enumerate(raw_noise):
+        if active_n[i]:
+            noise_rows.append(row)
+        elif any(active_n[max(i - 1, 0) : i + 2]):
+            noise_rows.append([row[0], 0.0, 0.0, 0.0, 0.0, 0.0])
+
     transients = []
     for ev in _extract_transients(y, sr):
         ti_prev = int(np.argmin(np.abs(stft_times - max(0.0, ev[0] - 0.025))))
         ti_now = int(np.argmin(np.abs(stft_times - ev[0])))
-        if (rms_t[ti_prev] / rms_scale) < 0.25 or float(flat_t[ti_now]) > 0.05:
+        if (rms_t[ti_prev] / rms_scale) < 0.25 or float(flat_t[ti_now]) > 0.05 or float(flat_hi_t[ti_now]) > 0.12:
             transients.append(ev)
     return compact_v, noise_rows, transients
 
@@ -321,7 +414,7 @@ def decompile_to_code(wave: np.ndarray, sr: int, out_py: Path) -> tuple[float, l
     stft_mag = np.abs(librosa.stft(y, n_fft=1024, hop_length=256, window="hann"))
     freqs = librosa.fft_frequencies(sr=SR_WORK, n_fft=1024)
     stft_times = librosa.frames_to_time(np.arange(stft_mag.shape[1]), sr=SR_WORK, hop_length=256)
-    h_stft, _ = librosa.decompose.hpss(stft_mag)
+    h_stft, p_stft = librosa.decompose.hpss(stft_mag)
     h_ratio = float(np.sum(h_stft**2) / (np.sum(stft_mag**2) + 1e-9))
 
     cqt = np.abs(
@@ -335,12 +428,12 @@ def decompile_to_code(wave: np.ndarray, sr: int, out_py: Path) -> tuple[float, l
     voiced_vals = f0_all[f0_all > 0]
     voiced_frac = len(voiced_vals) / max(len(f0_all), 1)
     f0_span_st = (
-        float(12.0 * np.log2(np.percentile(voiced_vals, 95) / max(np.percentile(voiced_vals, 5), 1.0)))
+        float(12.0 * np.log2(np.percentile(voiced_vals, 90) / max(np.percentile(voiced_vals, 10), 1.0)))
         if len(voiced_vals) > 8
         else 0.0
     )
 
-    has_music = peak_sharpness > 6.5 and f0_span_st > 10.0 and h_ratio > 0.55
+    has_music = peak_sharpness > 6.5 and f0_span_st > 14.0 and h_ratio > 0.60
     has_voice = (not has_music) and voiced_frac >= 0.12
 
     lines = [
@@ -366,7 +459,7 @@ def decompile_to_code(wave: np.ndarray, sr: int, out_py: Path) -> tuple[float, l
             ["    ],", "    B=0.00004, strike=0.135, bright=1.18, decay=1.0, detune_cents=0.9, thump=0.14,", ")"],
         )
     elif has_voice:
-        v_rows, n_rows, tr_rows = _extract_voice_and_noise(y, SR_WORK, snd, pitch, stft_mag, freqs, stft_times)
+        v_rows, n_rows, tr_rows = _extract_voice_and_noise(y, SR_WORK, snd, pitch, stft_mag, p_stft, freqs, stft_times)
         tracks.append(f"voice({len(v_rows)} kf)")
         _emit(
             lines,
